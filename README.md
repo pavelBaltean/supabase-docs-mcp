@@ -9,14 +9,17 @@ An MCP server that lets agents search the Supabase documentation, built eval-fir
 
 ### Results so far
 
-Local `qwen2.5:14b` via Ollama, 20 tasks × 3 repeats per arm, code at `4585c99`:
+Local `qwen2.5:14b` via Ollama, 20 tasks × 3 repeats per arm (no_tool and this server at `4585c99`, the official arm in a separate run at `7ca730d`):
 
 | Arm | Task success | Tool calls / task | Input tokens / task | Latency / task |
 |---|---|---|---|---|
 | no_tool (memory only) | 5% | 0 | 78 | 5.7 s |
 | this server | **65%** | 1.0 | 1,615 | 21.5 s |
+| official Supabase MCP `search_docs` | 2% | 1.6 | 4,115 | 21.2 s |
 
 Paired by task: **+60 points** (95% bootstrap CI +42 to +75). The tool arm is noisy: success varies by ±12 points between repeats, and 10 of its 12 failing tasks pass in at least one repeat. Of the 21 failed runs with the tool, 16 were answers in Thai (a known `qwen2.5` habit, graded as failures), 3 never called the tool, and only 3 were retrieval misses, all on one task that the retrieval eval also flags. So for this model the bottleneck is instruction following, not search.
+
+The official `search_docs` scored 2% with the same model (this server minus official, paired by task: +63 points, 95% CI +47 to +78). That is a statement about a 14B local model, not about the official tool in general: in 20 of 60 runs the model never called it, and in most of the rest its answers report GraphQL query errors before falling back to memory. When the query is valid, the tool returns the right page. The likely lesson is that a tool whose input is a query language raises the bar for the model, which is worth measuring with Claude before drawing conclusions; the harness supports that run, I have not paid for it yet.
 
 Retrieval (`npm run eval:retrieval`, the CI gate):
 
