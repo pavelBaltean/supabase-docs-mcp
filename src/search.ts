@@ -4,11 +4,25 @@ const STOPWORDS = new Set(
   "a an and are as at be by can do does for from how i in is it of on or that the this to what when which with you your".split(" "),
 );
 
+/** A light suffix stemmer so "limits", "limited" and "limit" match; short tokens are left alone. */
+export function stem(token: string): string {
+  if (token.length <= 4 || /\d/.test(token)) return token;
+  if (token.endsWith("ies")) return `${token.slice(0, -3)}y`;
+  if (token.endsWith("sses")) return token.slice(0, -2);
+  if (token.endsWith("ing") && token.length > 5) return token.slice(0, -3);
+  if (token.endsWith("ed") && token.length > 5) return token.slice(0, -2);
+  if (token.endsWith("es") && /(x|ch|sh)es$/.test(token)) return token.slice(0, -2);
+  if (token.endsWith("s") && !token.endsWith("ss") && !token.endsWith("us")) return token.slice(0, -1);
+  return token;
+}
+
+/** Lowercases, splits on anything that is not a letter, digit or underscore, drops stopwords and stems. Single digits are kept. */
 export function tokenize(text: string): string[] {
   return text
     .toLowerCase()
-    .split(/[^a-z0-9_]+/)
-    .filter((t) => t.length > 1 && !STOPWORDS.has(t));
+    .split(/[^\p{L}\p{N}_]+/u)
+    .filter((t) => (t.length > 1 || /\d/.test(t)) && !STOPWORDS.has(t))
+    .map(stem);
 }
 
 export interface SearchHit {
@@ -24,8 +38,8 @@ export class SearchIndex {
 
   constructor(
     readonly chunks: Chunk[],
-    private readonly k1 = 1.2,
-    private readonly b = 0.75,
+    private readonly k1 = 0.9,
+    private readonly b = 0.3,
   ) {
     this.docs = chunks.map((chunk) => {
       const tokens = tokenize(`${chunk.title} ${chunk.heading} ${chunk.title} ${chunk.heading} ${chunk.text}`);
