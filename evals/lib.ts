@@ -8,7 +8,8 @@ export interface Task {
   expect: string[];
 }
 
-export type Arm = "no_tool" | "tool";
+/** "no_tool" answers from memory, "tool" uses this server, "official" uses the official Supabase MCP search_docs baseline. */
+export type Arm = "no_tool" | "tool" | "official";
 
 export interface RunResult {
   taskId: string;
@@ -78,7 +79,7 @@ export async function runTask(
       max_tokens: 16000,
       system: SYSTEM_PROMPT,
       messages,
-      ...(arm === "tool" && opts.tools ? { tools: opts.tools } : {}),
+      ...(arm !== "no_tool" && opts.tools ? { tools: opts.tools } : {}),
     });
     inputTokens += response.usage.input_tokens;
     cacheReadTokens += response.usage.cache_read_input_tokens ?? 0;
@@ -172,14 +173,14 @@ export function summarize(results: RunResult[], arm: Arm): ArmSummary {
   };
 }
 
-/** Per-task pass rate in each arm, so the comparison is paired by task rather than by pooled averages. */
-export function pairedTasks(results: RunResult[]): { taskId: string; noTool: number; tool: number }[] {
+/** Per-task pass rate in two arms, so the comparison is paired by task rather than by pooled averages. */
+export function pairedTasks(results: RunResult[], a: Arm = "no_tool", b: Arm = "tool"): { taskId: string; noTool: number; tool: number }[] {
   const ids = [...new Set(results.map((r) => r.taskId))];
   const rate = (id: string, arm: Arm) => {
     const rows = results.filter((r) => r.taskId === id && r.arm === arm);
     return rows.length ? rows.filter((r) => r.passed).length / rows.length : 0;
   };
-  return ids.map((taskId) => ({ taskId, noTool: rate(taskId, "no_tool"), tool: rate(taskId, "tool") }));
+  return ids.map((taskId) => ({ taskId, noTool: rate(taskId, a), tool: rate(taskId, b) }));
 }
 
 /** 95% bootstrap interval for the mean per-task difference (tool minus no_tool), resampling tasks. */
@@ -200,9 +201,15 @@ export function bootstrapDelta(pairs: { noTool: number; tool: number }[], iterat
 export function formatReport(model: string, repeats: number, summaries: ArmSummary[], results: RunResult[]): string {
   const pct = (x: number) => `${(x * 100).toFixed(0)}%`;
   const tasks = new Set(results.map((r) => r.taskId)).size;
-  const pairs = pairedTasks(results);
-  const [low, high] = bootstrapDelta(pairs);
-  const mean = pairs.reduce((a, p) => a + p.tool - p.noTool, 0) / pairs.length;
+  const arms = new Set(results.map((r) => r.arm));
+  const comparisons = ([["no_tool", "tool"], ["no_tool", "official"], ["official", "tool"]] as [Arm, Arm][])
+    .filter(([a, b]) => arms.has(a) && arms.has(b))
+    .map(([a, b]) => {
+      const pairs = pairedTasks(results, a, b);
+      const [low, high] = bootstrapDelta(pairs);
+      const mean = pairs.reduce((sum, p) => sum + p.tool - p.noTool, 0) / pairs.length;
+      return `- ${b} minus ${a}: ${mean >= 0 ? "+" : ""}${pct(mean)} (95% bootstrap CI ${pct(low)} to ${pct(high)})`;
+    });
   const lines = [
     `Model: \`${model}\` · ${tasks} tasks × ${repeats} repeats per arm`,
     "",
@@ -213,7 +220,8 @@ export function formatReport(model: string, repeats: number, summaries: ArmSumma
         `| ${s.arm} | ${pct(s.successRate)} | ±${pct(s.successStdDev)} | ${s.avgToolCalls.toFixed(1)} | ${Math.round(s.avgInputTokens)} | ${Math.round(s.avgOutputTokens)} | ${s.costPerTaskUsd === null ? "n/a" : `$${s.costPerTaskUsd.toFixed(4)}`} | ${(s.avgLatencyMs / 1000).toFixed(1)}s | ${s.errors} |`,
     ),
     "",
-    `Paired by task, tool minus no_tool: ${mean >= 0 ? "+" : ""}${pct(mean)} (95% bootstrap CI ${pct(low)} to ${pct(high)}).`,
+    "Paired by task:",
+    ...comparisons,
     "",
     "Failed tasks:",
     ...summaries.map((s) => {
