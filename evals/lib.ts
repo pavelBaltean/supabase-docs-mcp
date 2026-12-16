@@ -20,7 +20,10 @@ export interface RunResult {
   toolCalls: number;
   inputTokens: number;
   outputTokens: number;
-  costUsd: number;
+  /** Null when the model has no entry in PRICES. */
+  costUsd: number | null;
+  latencyMs: number;
+  error?: string;
 }
 
 /** USD per million tokens (input, output). */
@@ -29,13 +32,21 @@ export const PRICES: Record<string, [number, number]> = {
   "claude-sonnet-5-5": [2, 10],
   "claude-haiku-5-5": [0.1, 0.5],
 };
+/** Cache reads are billed at a tenth of the input price. */
+const CACHE_READ_FACTOR = 0.1;
 
 export const SYSTEM_PROMPT =
-  "You answer questions about Supabase. Give the specific numbers, names and limits the question asks for, in two or three sentences. " +
+  "You answer questions about Supabase in English. Give the specific numbers, names and limits the question asks for, in two or three sentences. " +
   "If tools are available, check the documentation before answering instead of relying on memory.";
 
+/** Share of letters outside the Latin script; answers in another language fail even if the numbers match. */
+export function foreignLetterShare(answer: string): number {
+  const letters = answer.match(/\p{L}/gu) ?? [];
+  return letters.length ? letters.filter((l) => !/\p{Script=Latin}/u.test(l)).length / letters.length : 0;
+}
+
 export function score(task: Task, answer: string): boolean {
-  return task.expect.every((pattern) => new RegExp(pattern, "i").test(answer));
+  return foreignLetterShare(answer) < 0.2 && task.expect.every((pattern) => new RegExp(pattern, "i").test(answer));
 }
 
 export type CreateMessage = (params: Anthropic.MessageCreateParamsNonStreaming) => Promise<Anthropic.Message>;
@@ -53,7 +64,9 @@ export async function runTask(
   opts: { model: string; createMessage: CreateMessage; mcp?: Client; tools?: Anthropic.Tool[]; maxTurns?: number },
 ): Promise<RunResult> {
   const messages: Anthropic.MessageParam[] = [{ role: "user", content: task.question }];
+  const started = Date.now();
   let inputTokens = 0;
+  let cacheReadTokens = 0;
   let outputTokens = 0;
   let toolCalls = 0;
   let answer = "";
@@ -67,7 +80,8 @@ export async function runTask(
       messages,
       ...(arm === "tool" && opts.tools ? { tools: opts.tools } : {}),
     });
-    inputTokens += response.usage.input_tokens + (response.usage.cache_read_input_tokens ?? 0);
+    inputTokens += response.usage.input_tokens;
+    cacheReadTokens += response.usage.cache_read_input_tokens ?? 0;
     outputTokens += response.usage.output_tokens;
     stopReason = response.stop_reason;
     answer = response.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n");
@@ -90,7 +104,7 @@ export async function runTask(
     messages.push({ role: "user", content: results });
   }
 
-  const [inPrice, outPrice] = PRICES[opts.model] ?? [0, 0];
+  const price = PRICES[opts.model] ?? (opts.model.startsWith("ollama:") ? ([0, 0] as [number, number]) : undefined);
   return {
     taskId: task.id,
     arm,
@@ -99,9 +113,18 @@ export async function runTask(
     answer,
     stopReason,
     toolCalls,
-    inputTokens,
+    inputTokens: inputTokens + cacheReadTokens,
     outputTokens,
-    costUsd: (inputTokens * inPrice + outputTokens * outPrice) / 1e6,
+    costUsd: price ? ((inputTokens + cacheReadTokens * CACHE_READ_FACTOR) * price[0] + outputTokens * price[1]) / 1e6 : null,
+    latencyMs: Date.now() - started,
+  };
+}
+
+/** Records a run that threw (rate limit, network, local model down) as a failure instead of losing the whole eval. */
+export function failedRun(task: Task, arm: Arm, repeat: number, error: unknown): RunResult {
+  return {
+    taskId: task.id, arm, repeat, passed: false, answer: "", stopReason: null, toolCalls: 0,
+    inputTokens: 0, outputTokens: 0, costUsd: null, latencyMs: 0, error: error instanceof Error ? error.message : String(error),
   };
 }
 
@@ -116,11 +139,14 @@ export interface ArmSummary {
   avgToolCalls: number;
   avgInputTokens: number;
   avgOutputTokens: number;
-  costPerTaskUsd: number;
+  costPerTaskUsd: number | null;
+  avgLatencyMs: number;
+  errors: number;
 }
 
 export function summarize(results: RunResult[], arm: Arm): ArmSummary {
   const rows = results.filter((r) => r.arm === arm);
+  if (rows.length === 0) throw new Error(`No results for arm "${arm}"`);
   const repeats = [...new Set(rows.map((r) => r.repeat))];
   const rates = repeats.map((rep) => {
     const run = rows.filter((r) => r.repeat === rep);
@@ -140,21 +166,54 @@ export function summarize(results: RunResult[], arm: Arm): ArmSummary {
     avgToolCalls: avg((r) => r.toolCalls),
     avgInputTokens: avg((r) => r.inputTokens),
     avgOutputTokens: avg((r) => r.outputTokens),
-    costPerTaskUsd: avg((r) => r.costUsd),
+    costPerTaskUsd: rows.every((r) => r.costUsd !== null || r.error) ? avg((r) => r.costUsd ?? 0) : null,
+    avgLatencyMs: avg((r) => r.latencyMs),
+    errors: rows.filter((r) => r.error).length,
   };
 }
 
-export function formatReport(model: string, summaries: ArmSummary[], results: RunResult[]): string {
+/** Per-task pass rate in each arm, so the comparison is paired by task rather than by pooled averages. */
+export function pairedTasks(results: RunResult[]): { taskId: string; noTool: number; tool: number }[] {
+  const ids = [...new Set(results.map((r) => r.taskId))];
+  const rate = (id: string, arm: Arm) => {
+    const rows = results.filter((r) => r.taskId === id && r.arm === arm);
+    return rows.length ? rows.filter((r) => r.passed).length / rows.length : 0;
+  };
+  return ids.map((taskId) => ({ taskId, noTool: rate(taskId, "no_tool"), tool: rate(taskId, "tool") }));
+}
+
+/** 95% bootstrap interval for the mean per-task difference (tool minus no_tool), resampling tasks. */
+export function bootstrapDelta(pairs: { noTool: number; tool: number }[], iterations = 2000, seed = 1): [number, number] {
+  let state = seed;
+  const random = () => ((state = (state * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+  const deltas = pairs.map((p) => p.tool - p.noTool);
+  const means: number[] = [];
+  for (let i = 0; i < iterations; i++) {
+    let sum = 0;
+    for (let j = 0; j < deltas.length; j++) sum += deltas[Math.floor(random() * deltas.length)];
+    means.push(sum / deltas.length);
+  }
+  means.sort((a, b) => a - b);
+  return [means[Math.floor(iterations * 0.025)], means[Math.floor(iterations * 0.975)]];
+}
+
+export function formatReport(model: string, repeats: number, summaries: ArmSummary[], results: RunResult[]): string {
   const pct = (x: number) => `${(x * 100).toFixed(0)}%`;
+  const tasks = new Set(results.map((r) => r.taskId)).size;
+  const pairs = pairedTasks(results);
+  const [low, high] = bootstrapDelta(pairs);
+  const mean = pairs.reduce((a, p) => a + p.tool - p.noTool, 0) / pairs.length;
   const lines = [
-    `Model: \`${model}\` · ${summaries[0]?.runs ?? 0} runs per arm`,
+    `Model: \`${model}\` · ${tasks} tasks × ${repeats} repeats per arm`,
     "",
-    "| Arm | Task success | Std dev across repeats | Tool calls / task | Input tokens / task | Output tokens / task | Cost / task |",
-    "|---|---|---|---|---|---|---|",
+    "| Arm | Task success | Spread across repeats (SD) | Tool calls / task | Input tokens / task | Output tokens / task | Cost / task | Latency / task | Errors |",
+    "|---|---|---|---|---|---|---|---|---|",
     ...summaries.map(
       (s) =>
-        `| ${s.arm} | ${pct(s.successRate)} | ±${pct(s.successStdDev)} | ${s.avgToolCalls.toFixed(1)} | ${Math.round(s.avgInputTokens)} | ${Math.round(s.avgOutputTokens)} | $${s.costPerTaskUsd.toFixed(4)} |`,
+        `| ${s.arm} | ${pct(s.successRate)} | ±${pct(s.successStdDev)} | ${s.avgToolCalls.toFixed(1)} | ${Math.round(s.avgInputTokens)} | ${Math.round(s.avgOutputTokens)} | ${s.costPerTaskUsd === null ? "n/a" : `$${s.costPerTaskUsd.toFixed(4)}`} | ${(s.avgLatencyMs / 1000).toFixed(1)}s | ${s.errors} |`,
     ),
+    "",
+    `Paired by task, tool minus no_tool: ${mean >= 0 ? "+" : ""}${pct(mean)} (95% bootstrap CI ${pct(low)} to ${pct(high)}).`,
     "",
     "Failed tasks:",
     ...summaries.map((s) => {

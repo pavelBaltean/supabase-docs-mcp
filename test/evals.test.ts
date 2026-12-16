@@ -3,7 +3,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { formatReport, mcpTools, runTask, score, summarize, type RunResult, type Task } from "../evals/lib.js";
+import { bootstrapDelta, failedRun, formatReport, mcpTools, pairedTasks, runTask, score, summarize, type RunResult, type Task } from "../evals/lib.js";
 import { loadCorpus } from "../src/corpus.js";
 import { SearchIndex } from "../src/search.js";
 import { createServer } from "../src/server.js";
@@ -27,6 +27,10 @@ describe("score", () => {
   it("needs every pattern to match, case-insensitively", () => {
     expect(score(task, "Ports 25 and 587")).toBe(true);
     expect(score(task, "Port 25 only")).toBe(false);
+  });
+
+  it("fails answers in another language even when the numbers match", () => {
+    expect(score(task, "พอร์ต 25 และ 587 ถูกบล็อก")).toBe(false);
   });
 
   it("every task in tasks.json has valid regexes", () => {
@@ -79,7 +83,7 @@ describe("runTask", () => {
 
 describe("summarize", () => {
   const row = (repeat: number, taskId: string, passed: boolean): RunResult => ({
-    taskId, arm: "tool", repeat, passed, answer: "", stopReason: "end_turn", toolCalls: 1, inputTokens: 100, outputTokens: 10, costUsd: 0.001,
+    taskId, arm: "tool", repeat, passed, answer: "", stopReason: "end_turn", toolCalls: 1, inputTokens: 100, outputTokens: 10, costUsd: 0.001, latencyMs: 1000,
   });
 
   it("reports mean success, spread across repeats and flaky tasks", () => {
@@ -88,6 +92,32 @@ describe("summarize", () => {
     expect(s.successRate).toBeCloseTo(0.75);
     expect(s.successStdDev).toBeCloseTo(0.25);
     expect(s.flakyTasks).toEqual(["b"]);
-    expect(formatReport("claude-opus-5-5", [s], results)).toContain("| tool | 75% | ±25% |");
+    expect(formatReport("claude-opus-5-5", 2, [s], results)).toContain("| tool | 75% | ±25% |");
+  });
+});
+
+describe("paired comparison", () => {
+  it("compares arms per task and bootstraps the mean difference", () => {
+    const r = (taskId: string, arm: "tool" | "no_tool", passed: boolean): RunResult => ({
+      taskId, arm, repeat: 0, passed, answer: "", stopReason: "end_turn", toolCalls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0, latencyMs: 0,
+    });
+    const results = [r("a", "tool", true), r("a", "no_tool", false), r("b", "tool", true), r("b", "no_tool", true)];
+    expect(pairedTasks(results)).toEqual([{ taskId: "a", noTool: 0, tool: 1 }, { taskId: "b", noTool: 1, tool: 1 }]);
+    const [low, high] = bootstrapDelta(pairedTasks(results));
+    expect(low).toBeGreaterThanOrEqual(0);
+    expect(high).toBeLessThanOrEqual(1);
+  });
+
+  it("records a thrown run as a failure with the error message", () => {
+    expect(failedRun(task, "tool", 0, new Error("429"))).toMatchObject({ passed: false, error: "429", costUsd: null });
+  });
+
+  it("reports unknown model prices as n/a instead of $0", async () => {
+    const result = await runTask(task, "no_tool", 0, {
+      model: "some-unknown-model",
+      createMessage: async () => message([{ type: "text", text: "25 587", citations: null } as Anthropic.TextBlock], "end_turn"),
+    });
+    expect(result.costUsd).toBeNull();
+    expect(formatReport("some-unknown-model", 1, [summarize([result], "no_tool")], [result])).toContain("| n/a |");
   });
 });

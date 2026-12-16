@@ -5,17 +5,20 @@ import type { CreateMessage } from "./lib.js";
 interface OllamaMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  tool_name?: string;
   tool_calls?: { function: { name: string; arguments: Record<string, unknown> } }[];
 }
 
 interface OllamaResponse {
   message: OllamaMessage;
+  done_reason?: string;
   prompt_eval_count?: number;
   eval_count?: number;
 }
 
 function toOllamaMessages(params: Anthropic.MessageCreateParamsNonStreaming): OllamaMessage[] {
   const out: OllamaMessage[] = [];
+  const toolNames = new Map<string, string>();
   if (typeof params.system === "string") out.push({ role: "system", content: params.system });
   for (const m of params.messages) {
     if (typeof m.content === "string") {
@@ -23,6 +26,7 @@ function toOllamaMessages(params: Anthropic.MessageCreateParamsNonStreaming): Ol
       continue;
     }
     if (m.role === "assistant") {
+      for (const b of m.content) if (b.type === "tool_use") toolNames.set(b.id, b.name);
       out.push({
         role: "assistant",
         content: m.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n"),
@@ -33,7 +37,8 @@ function toOllamaMessages(params: Anthropic.MessageCreateParamsNonStreaming): Ol
       continue;
     }
     for (const b of m.content) {
-      if (b.type === "tool_result") out.push({ role: "tool", content: typeof b.content === "string" ? b.content : JSON.stringify(b.content) });
+      if (b.type === "tool_result")
+        out.push({ role: "tool", tool_name: toolNames.get(b.tool_use_id), content: typeof b.content === "string" ? b.content : JSON.stringify(b.content) });
       else if (b.type === "text") out.push({ role: "user", content: b.text });
     }
   }
@@ -49,7 +54,8 @@ export function ollamaCreateMessage(baseUrl = "http://localhost:11434"): CreateM
       body: JSON.stringify({
         model: params.model.replace(/^ollama:/, ""),
         stream: false,
-        options: { temperature: 0.7 },
+        // A large context so long tool results and multi-turn runs are not silently cut.
+        options: { num_ctx: 32768 },
         messages: toOllamaMessages(params),
         tools: params.tools?.map((t) => {
           const tool = t as Anthropic.Tool;
@@ -70,7 +76,7 @@ export function ollamaCreateMessage(baseUrl = "http://localhost:11434"): CreateM
       role: "assistant",
       model: params.model,
       content,
-      stop_reason: toolCalls.length ? "tool_use" : "end_turn",
+      stop_reason: toolCalls.length ? "tool_use" : data.done_reason === "length" ? "max_tokens" : "end_turn",
       stop_sequence: null,
       usage: { input_tokens: data.prompt_eval_count ?? 0, output_tokens: data.eval_count ?? 0 },
     } as Anthropic.Message;

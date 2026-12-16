@@ -23,7 +23,8 @@ describe("ollamaCreateMessage", () => {
     const body = JSON.parse((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
     expect(body.model).toBe("qwen2.5:14b");
     expect(body.messages.map((m: { role: string }) => m.role)).toEqual(["system", "user", "assistant", "tool"]);
-    expect(body.messages[3].content).toBe("result text");
+    expect(body.messages[3]).toMatchObject({ content: "result text", tool_name: "search_docs" });
+    expect(body.options.num_ctx).toBeGreaterThanOrEqual(16384);
     expect(body.tools[0].function.name).toBe("search_docs");
     expect(reply.stop_reason).toBe("tool_use");
     expect(reply.content[0]).toMatchObject({ type: "tool_use", name: "search_docs", input: { query: "ports" } });
