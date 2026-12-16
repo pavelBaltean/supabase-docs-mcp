@@ -1,0 +1,22 @@
+{
+  "question": {
+    "recallAt1": 0.7,
+    "recallAt4": 0.95,
+    "mrr": 0.7791666666666667,
+    "missesAt4": [
+      "ef-function-count"
+    ]
+  },
+  "keywords": {
+    "recallAt1": 0.55,
+    "recallAt4": 0.75,
+    "mrr": 0.6421428571428571,
+    "missesAt4": [
+      "ef-recursive",
+      "ef-log-length",
+      "ef-html",
+      "realtime-connections",
+      "realtime-broadcast-payload"
+    ]
+  }
+}

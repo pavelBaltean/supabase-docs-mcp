@@ -24,14 +24,15 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "fetch-docs": "tsx scripts/fetch-docs.ts",
-    "eval": "tsx evals/run.ts"
+    "eval": "tsx evals/run.ts",
+    "eval:retrieval": "tsx evals/retrieval.ts"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.22.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@anthropic-ai/sdk": "^1.22.0",
     "@types/node": "^26.6.12",
     "tsup": "^9.0.0",
     "tsx": "^4.23.16",
