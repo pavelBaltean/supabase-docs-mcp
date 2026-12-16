@@ -1,0 +1,27 @@
+---
+title: 'Edge Functions limits'
+---
+
+import Foo from './foo'
+
+Look up the limits that apply to Edge Functions.
+
+## Runtime limits
+
+| Limit                 | Value                                     |
+| --------------------- | ----------------------------------------- |
+| Maximum memory        | 256MB                                     |
+| Maximum CPU time      | 2s                                        |
+
+<Admonition type="note">
+Workers restart after the wall clock limit.
+</Admonition>
+
+## Other limits
+
+- Outgoing connections to ports `25` and `587` are not allowed.
+
+```bash
+## not a heading inside code
+supabase functions deploy
+```
