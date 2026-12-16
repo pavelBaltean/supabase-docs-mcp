@@ -4,3 +4,4 @@ corpus/
 results/*.json
 .env
 results/latest.md
+results/*.jsonl
