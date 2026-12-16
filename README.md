@@ -16,7 +16,7 @@ Local `qwen2.5:14b` via Ollama, 20 tasks × 3 repeats per arm, code at `4585c99`
 | no_tool (memory only) | 5% | 0 | 78 | 5.7 s |
 | this server | **65%** | 1.0 | 1,615 | 21.5 s |
 
-Paired by task: **+60 points** (95% bootstrap CI +42 to +75). Of the 21 failed runs with the tool, 16 were answers in Thai (a known `qwen2.5` habit, graded as failures), 3 never called the tool, and only 3 were retrieval misses, all on one task that the retrieval eval also flags. So for this model the bottleneck is instruction following, not search.
+Paired by task: **+60 points** (95% bootstrap CI +42 to +75). The tool arm is noisy: success varies by ±12 points between repeats, and 10 of its 12 failing tasks pass in at least one repeat. Of the 21 failed runs with the tool, 16 were answers in Thai (a known `qwen2.5` habit, graded as failures), 3 never called the tool, and only 3 were retrieval misses, all on one task that the retrieval eval also flags. So for this model the bottleneck is instruction following, not search.
 
 Retrieval (`npm run eval:retrieval`, the CI gate):
 
@@ -88,7 +88,9 @@ The official server's `search_docs` takes a GraphQL query against the hosted Con
 
 ### Known gaps
 
-- 20 tasks is enough to see a 60-point effect, not a 5-point one; the next step is a larger set generated from the limit tables, with a held-out split for tuning.
+- The task set is narrow: 10 of 20 tasks come from one page (Edge Functions limits) and most ask for plan limits a model cannot know from memory, so the no-tool arm is close to zero by design and the result mostly shows that lookup beats guessing. Because tasks sharing a page are not independent, the bootstrap interval is narrower than it should be. Next: a larger set from other pages, including "how do I" tasks, with a held-out split for tuning.
+- The `official` arm queries the live Content API while the expected answers come from the docs pinned at `1595a93`; a limit that changed since then fails that arm by construction, so its failures need checking against the live page before counting them.
+- Latency is measured with concurrent requests to one local Ollama instance, so it includes queueing and is only comparable within a run.
 - Plain BM25 misses paraphrases (keyword recall@4 is 75%); hybrid search with pgvector embeddings is the obvious next experiment, judged by the same retrieval gate.
 - Assertions are regexes, which suits numeric limits; open-ended "how do I" questions would need an LLM judge with a rubric, calibrated against human labels.
 - Results above are from one local model; the harness supports Claude through the Anthropic API, which I have not run here.
